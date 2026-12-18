@@ -1,7 +1,6 @@
 """Target classification and isolated source loading."""
 
 from __future__ import annotations
-
 import asyncio
 import re
 import shutil
@@ -50,7 +49,11 @@ class WorkspaceManager:
     """Create a run-scoped copy so user source is never edited in place."""
 
     def __init__(self, settings: AccessPilotSettings | None = None) -> None:
-        self.settings = settings or get_settings()
+        self._settings = settings
+
+    @property
+    def settings(self) -> AccessPilotSettings:
+        return self._settings or get_settings()
 
     async def prepare(
         self, request: AccessPilotRequest, run_id: str
@@ -59,6 +62,15 @@ class WorkspaceManager:
         if run_root.exists():
             raise AccessPilotError(f"Run workspace already exists: {run_id}")
         run_root.mkdir(parents=True)
+        try:
+            return await self._prepare_inside(request, run_root)
+        except Exception:
+            shutil.rmtree(run_root, ignore_errors=True)
+            raise
+
+    async def _prepare_inside(
+        self, request: AccessPilotRequest, run_root: Path
+    ) -> tuple[ResolvedTarget, Path | None]:
 
         if request.target == "sample://vulnerable-app" or request.demo_mode:
             destination = run_root / "repository"

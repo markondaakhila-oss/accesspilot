@@ -1,16 +1,28 @@
 import type {
+  AgentExecutionStep,
   AppConfig,
+  ApprovalRecord,
   ApprovalRequest,
   ChangedFile,
   Issue,
   IssueStatus,
+  IssueVerificationStatus,
+  MonitoringAlert,
+  MonitoringComparison,
+  MonitoringExecution,
+  MonitoringTarget,
+  MonitoringTargetCreate,
+  MonitoringTargetUpdate,
+  OverviewMetrics,
   PreviewDetails,
   PullRequestDraft,
   RepairPlanItem,
   RunRequest,
+  RunSummary,
   RunView,
   SelectOption,
   Severity,
+  SourceLocation,
   TestResult,
 } from "./types";
 
@@ -132,6 +144,39 @@ function normalizeConfidence(value: unknown): number | undefined {
   return Math.max(0, Math.min(1, confidence > 1 ? confidence / 100 : confidence));
 }
 
+function normalizeVerificationStatus(value: unknown): IssueVerificationStatus | undefined {
+  const raw = stringValue(value).toLowerCase();
+  if (
+    [
+      "repaired_and_verified",
+      "repair_attempted_verification_failed",
+      "requires_human_review",
+      "not_automatically_repairable",
+    ].includes(raw)
+  ) {
+    return raw as IssueVerificationStatus;
+  }
+  return undefined;
+}
+
+function normalizeSourceLocations(value: unknown): SourceLocation[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item): SourceLocation | undefined => {
+      const loc = object(item);
+      const path = stringValue(pick(loc, "path"));
+      if (!path) return undefined;
+      return {
+        path,
+        line: numberValue(pick(loc, "line")),
+        column: numberValue(pick(loc, "column")),
+        snippet: stringValue(pick(loc, "snippet")) || undefined,
+        confidence: normalizeConfidence(pick(loc, "confidence")) ?? 0,
+      };
+    })
+    .filter((loc): loc is SourceLocation => Boolean(loc));
+}
+
 function normalizeIssue(value: unknown, index: number): Issue {
   const issue = object(value);
   const rule = stringValue(pick(issue, "rule_id", "rule", "code"));
@@ -148,6 +193,7 @@ function normalizeIssue(value: unknown, index: number): Issue {
 
   return {
     id: issueId,
+    ruleId: rule || undefined,
     title: stringValue(pick(issue, "title", "name", "description"), rule || `Issue ${index + 1}`),
     severity: normalizeSeverity(pick(issue, "severity", "impact", "priority")),
     wcag: stringList(pick(issue, "wcag", "wcag_references", "wcag_reference", "tags")),
@@ -157,6 +203,7 @@ function normalizeIssue(value: unknown, index: number): Issue {
       pick(issue, "explanation", "plain_language_explanation", "description", "help"),
       "No explanation is available yet.",
     ),
+    rootCause: stringValue(pick(issue, "root_cause")) || undefined,
     suggestedFix: stringValue(
       pick(issue, "suggested_fix", "suggested_fix_strategy", "fix", "recommendation"),
       "Repair strategy is still being investigated.",
@@ -164,7 +211,9 @@ function normalizeIssue(value: unknown, index: number): Issue {
     confidence: normalizeConfidence(pick(issue, "confidence", "confidence_score")),
     evidence: stringValue(pick(issue, "evidence", "dom_snippet", "snippet", "html")) || undefined,
     screenshotUrl: stringValue(pick(issue, "screenshot_url", "screenshot")) || undefined,
+    sourceLocations: normalizeSourceLocations(pick(issue, "source_locations")),
     status,
+    verificationStatus: normalizeVerificationStatus(pick(issue, "verification_status")),
     fixed: status === "fixed",
   };
 }
@@ -193,17 +242,21 @@ function normalizePlanItem(value: unknown, index: number): RepairPlanItem {
   };
 }
 
-function normalizeChangedFile(value: unknown): ChangedFile | undefined {
+export function normalizeChangedFile(value: unknown): ChangedFile | undefined {
   if (typeof value === "string") return { path: value };
   if (!isObject(value)) return undefined;
   const path = stringValue(pick(value, "path", "file", "filename"));
   if (!path) return undefined;
   return {
     path,
+    issueIds: stringList(pick(value, "issue_ids")),
     additions: numberValue(pick(value, "additions", "lines_added")),
     deletions: numberValue(pick(value, "deletions", "lines_deleted")),
     summary: stringValue(pick(value, "summary", "description")) || undefined,
     diff: stringValue(pick(value, "diff", "patch", "unified_diff")) || undefined,
+    originalContent: stringValue(pick(value, "original_content")) || undefined,
+    modifiedContent: stringValue(pick(value, "modified_content")) || undefined,
+    verificationStatus: normalizeVerificationStatus(pick(value, "verification_status")),
   };
 }
 
@@ -277,6 +330,52 @@ function normalizePrDraft(value: unknown): PullRequestDraft | undefined {
     commitMessage: stringValue(pick(draft, "commit_message", "commit")) || undefined,
     branch: stringValue(pick(draft, "branch", "branch_name")) || undefined,
     url: url || undefined,
+  };
+}
+
+function normalizeAgentStep(value: unknown): AgentExecutionStep | undefined {
+  const step = object(value);
+  const agentName = stringValue(pick(step, "agent_name", "agentName"));
+  const stage = stringValue(pick(step, "stage"));
+  if (!agentName) return undefined;
+  const rawStatus = stringValue(pick(step, "status"), "pending").toLowerCase();
+  const status: AgentExecutionStep["status"] = [
+    "pending",
+    "running",
+    "completed",
+    "failed",
+    "skipped",
+  ].includes(rawStatus)
+    ? (rawStatus as AgentExecutionStep["status"])
+    : "pending";
+  return {
+    agentName,
+    stage: stage || agentName,
+    status,
+    progress: numberValue(pick(step, "progress")) ?? 0,
+    outputSummary: stringValue(pick(step, "output_summary", "outputSummary")),
+    updatedAt: stringValue(pick(step, "updated_at", "updatedAt")) || undefined,
+  };
+}
+
+function normalizeApprovalRecord(value: unknown): ApprovalRecord | undefined {
+  const rec = object(value);
+  const decision = stringValue(pick(rec, "decision")).toLowerCase();
+  if (!["approve", "revise", "reject"].includes(decision)) return undefined;
+  const mode = stringValue(pick(rec, "integration_mode")).toLowerCase();
+  return {
+    decision: decision as ApprovalRecord["decision"],
+    diffSha256: stringValue(pick(rec, "diff_sha256")),
+    approvedHead: stringValue(pick(rec, "approved_head")) || undefined,
+    reviewerNote: stringValue(pick(rec, "reviewer_note")) || undefined,
+    integrationMode: ["remote_pr", "local_source", "dry_run"].includes(mode)
+      ? (mode as ApprovalRecord["integrationMode"])
+      : undefined,
+    integrationStatus: stringValue(pick(rec, "integration_status")) || undefined,
+    backupPath: stringValue(pick(rec, "backup_path")) || undefined,
+    rollbackAvailable: booleanValue(pick(rec, "rollback_available")),
+    rolledBack: booleanValue(pick(rec, "rolled_back")),
+    decidedAt: stringValue(pick(rec, "decided_at")),
   };
 }
 
@@ -359,6 +458,7 @@ export async function getConfig(): Promise<AppConfig> {
     remoteMutationsEnabled: booleanValue(
       pick(data, "remote_mutations_enabled", "remoteMutationsEnabled"),
     ),
+    orchestrator: stringValue(pick(data, "orchestrator"), "langgraph"),
   };
 }
 
@@ -367,6 +467,7 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
   const data = object(pick(envelope, "data") ?? envelope);
   const root = object(pick(data, "run", "state") ?? data);
   const request = object(pick(root, "request"));
+  const targetObj = object(pick(root, "target"));
   const scan = object(pick(root, "scan_results", "scan", "findings"));
   const verification = object(pick(root, "verification", "verification_report"));
   const diff = object(pick(root, "diff", "patch", "changes"));
@@ -387,7 +488,16 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
     .map(normalizeIssue);
   const issuesById = new Map(baselineIssues.map((issue) => [issue.id, issue]));
   for (const issue of verificationIssues) {
-    issuesById.set(issue.id, { ...issuesById.get(issue.id), ...issue });
+    const prev = issuesById.get(issue.id);
+    issuesById.set(issue.id, {
+      ...prev,
+      ...issue,
+      sourceLocations:
+        issue.sourceLocations && issue.sourceLocations.length > 0
+          ? issue.sourceLocations
+          : prev?.sourceLocations,
+      rootCause: issue.rootCause || prev?.rootCause,
+    });
   }
   const unresolvedIssueIds = new Set(stringList(pick(root, "unresolved_issue_ids")));
   const issues = [...issuesById.values()].map((issue) =>
@@ -404,6 +514,10 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
     .filter((value): value is string => Boolean(value))
     .join("\n\n");
   const tests = (Array.isArray(testValues) ? testValues : []).map(normalizeTest);
+  const agentStepValues = pick(root, "agent_steps");
+  const agentSteps = (Array.isArray(agentStepValues) ? agentStepValues : [])
+    .map(normalizeAgentStep)
+    .filter((step): step is AgentExecutionStep => Boolean(step));
   const status = stringValue(pick(root, "status", "state"), "queued")
     .trim()
     .toLowerCase()
@@ -415,7 +529,7 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
         pick(verification, "baseline_issue_count"),
     ) ?? issues.length;
   const afterCount = numberValue(
-      pick(metrics, "after", "after_count", "remaining_issues") ??
+    pick(metrics, "after", "after_count", "remaining_issues") ??
       pick(root, "after_count", "remaining_issue_count") ??
       pick(
         verification,
@@ -435,17 +549,17 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
     (afterCount !== undefined
       ? Math.max(0, beforeCount - afterCount)
       : issues.filter((issue) => issue.fixed).length);
-  const remainingCount =
-    afterCount ?? Math.max(0, beforeCount - fixedCount);
-  const approval = object(pick(root, "approval", "human_approval"));
-  const rawDecision = stringValue(pick(approval, "decision") ?? pick(root, "approval_decision")).toLowerCase();
+  const remainingCount = afterCount ?? Math.max(0, beforeCount - fixedCount);
+  const approvalObj = object(pick(root, "approval", "human_approval"));
+  const approval = normalizeApprovalRecord(approvalObj);
+  const rawDecision = stringValue(pick(approvalObj, "decision") ?? pick(root, "approval_decision")).toLowerCase();
   const approvalDecision = ["approve", "approved"].includes(rawDecision)
     ? "approve"
     : ["revise", "revision_requested"].includes(rawDecision)
       ? "revise"
-    : ["reject", "rejected"].includes(rawDecision)
-      ? "reject"
-      : undefined;
+      : ["reject", "rejected"].includes(rawDecision)
+        ? "reject"
+        : undefined;
   const draft = normalizePrDraft(pick(root, "pr_draft", "pull_request", "pr"));
   const pullRequestUrl = stringValue(pick(root, "pull_request_url", "pr_url"));
   const prDraft = draft
@@ -458,6 +572,8 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
     id: stringValue(pick(root, "id", "run_id", "session_id"), fallbackId),
     status,
     stage: stringValue(pick(root, "stage", "current_stage", "node", "current_node"), status),
+    orchestrator: stringValue(pick(root, "orchestrator")) || undefined,
+    targetKind: stringValue(pick(targetObj, "kind")) || undefined,
     message:
       stringValue(pick(root, "message", "status_message", "detail")) ||
       (() => {
@@ -480,6 +596,7 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
     tests,
     preview: normalizePreview(pick(root, "preview", "previews"), root),
     prDraft,
+    agentSteps,
     beforeCount,
     afterCount,
     fixedCount,
@@ -493,8 +610,7 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
         pick(root, "diff_hash", "patch_hash") ??
           pick(diff, "hash", "sha256") ??
           pick(verification, "diff_sha256"),
-      ) ||
-      undefined,
+      ) || undefined,
     remotePublicationRequested: booleanValue(
       pick(request, "execute_pull_request", "remote_publication_requested"),
     ),
@@ -502,6 +618,7 @@ export function normalizeRun(payload: unknown, fallbackId = ""): RunView {
       booleanValue(pick(root, "approval_required", "requires_approval")) ||
       ["waiting_for_approval", "awaiting_approval", "approval_required", "ready_for_review"].includes(status),
     approvalDecision,
+    approval,
     error:
       errorMessage(pick(root, "error", "failure")) ||
       (status === "failed" ? stringValue(pick(root, "message", "detail")) : undefined),
@@ -523,6 +640,26 @@ export async function getRun(runId: string): Promise<RunView> {
   return normalizeRun(payload, runId);
 }
 
+export async function getRunChanges(runId: string): Promise<ChangedFile[]> {
+  const payload = await fetchJson(`/api/runs/${encodeURIComponent(runId)}/changes`, {
+    cache: "no-store",
+  });
+  if (!Array.isArray(payload)) return [];
+  return payload
+    .map(normalizeChangedFile)
+    .filter((item): item is ChangedFile => Boolean(item));
+}
+
+export async function getRunApprovals(runId: string): Promise<ApprovalRecord[]> {
+  const payload = await fetchJson(`/api/runs/${encodeURIComponent(runId)}/approvals`, {
+    cache: "no-store",
+  });
+  if (!Array.isArray(payload)) return [];
+  return payload
+    .map(normalizeApprovalRecord)
+    .filter((item): item is ApprovalRecord => Boolean(item));
+}
+
 export async function submitApproval(
   runId: string,
   request: ApprovalRequest,
@@ -532,4 +669,89 @@ export async function submitApproval(
     body: JSON.stringify(request),
   });
   return normalizeRun(payload, runId);
+}
+
+export async function rollbackRun(runId: string): Promise<RunView> {
+  const payload = await fetchJson(`/api/runs/${encodeURIComponent(runId)}/rollback`, {
+    method: "POST",
+  });
+  return normalizeRun(payload, runId);
+}
+
+export async function getOverview(): Promise<OverviewMetrics> {
+  return (await fetchJson("/api/overview", { cache: "no-store" })) as OverviewMetrics;
+}
+
+export async function listRuns(): Promise<RunSummary[]> {
+  const payload = await fetchJson("/api/runs", { cache: "no-store" });
+  return Array.isArray(payload) ? (payload as RunSummary[]) : [];
+}
+
+export async function listMonitoringTargets(): Promise<MonitoringTarget[]> {
+  const payload = await fetchJson("/api/monitoring/targets", { cache: "no-store" });
+  return Array.isArray(payload) ? (payload as MonitoringTarget[]) : [];
+}
+
+export async function registerMonitoringTarget(
+  input: MonitoringTargetCreate,
+): Promise<MonitoringTarget> {
+  return (await fetchJson("/api/monitoring/targets", {
+    method: "POST",
+    body: JSON.stringify(input),
+  })) as MonitoringTarget;
+}
+
+export async function updateMonitoringTarget(
+  targetId: string,
+  patch: MonitoringTargetUpdate,
+): Promise<MonitoringTarget> {
+  return (await fetchJson(`/api/monitoring/targets/${encodeURIComponent(targetId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  })) as MonitoringTarget;
+}
+
+export async function controlMonitoringTarget(
+  targetId: string,
+  action: "start" | "pause" | "resume" | "stop",
+): Promise<MonitoringTarget> {
+  return (await fetchJson(
+    `/api/monitoring/targets/${encodeURIComponent(targetId)}/${action}`,
+    { method: "POST" },
+  )) as MonitoringTarget;
+}
+
+export async function triggerMonitoringScan(targetId: string): Promise<MonitoringExecution> {
+  return (await fetchJson(
+    `/api/monitoring/targets/${encodeURIComponent(targetId)}/scan`,
+    { method: "POST" },
+  )) as MonitoringExecution;
+}
+
+export async function getMonitoringHistory(targetId: string): Promise<MonitoringExecution[]> {
+  const payload = await fetchJson(
+    `/api/monitoring/targets/${encodeURIComponent(targetId)}/history`,
+    { cache: "no-store" },
+  );
+  return Array.isArray(payload) ? (payload as MonitoringExecution[]) : [];
+}
+
+export async function getMonitoringComparison(targetId: string): Promise<MonitoringComparison> {
+  return (await fetchJson(
+    `/api/monitoring/targets/${encodeURIComponent(targetId)}/comparison`,
+    { cache: "no-store" },
+  )) as MonitoringComparison;
+}
+
+export async function getMonitoringAlerts(targetId?: string): Promise<MonitoringAlert[]> {
+  const query = targetId ? `?target_id=${encodeURIComponent(targetId)}` : "";
+  const payload = await fetchJson(`/api/monitoring/alerts${query}`, { cache: "no-store" });
+  return Array.isArray(payload) ? (payload as MonitoringAlert[]) : [];
+}
+
+export async function acknowledgeAlert(alertId: string): Promise<MonitoringAlert> {
+  return (await fetchJson(
+    `/api/monitoring/alerts/${encodeURIComponent(alertId)}/acknowledge`,
+    { method: "POST" },
+  )) as MonitoringAlert;
 }

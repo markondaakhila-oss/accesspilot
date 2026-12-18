@@ -263,3 +263,66 @@ automation. Complex framework behavior, authenticated flows, shadow DOM,
 cross-origin iframes, canvas content, mobile assistive technology, subjective
 alternative text, and application-specific keyboard models still need human
 testing. See [limitations.md](docs/limitations.md).
+
+
+## Hybrid LangGraph + Google ADK Architecture
+
+AccessPilot uses a **Hybrid Shared-Core Architecture**:
+
+- **Primary Orchestrator (`LangGraph`)**: `app/langgraph_workflow.py` compiles a typed `StateGraph` with `RetryPolicy`, bounded loop prevention, `interrupt()` / `Command(resume=...)` human gates, and durable `AsyncSqliteSaver` checkpointing (`.accesspilot/checkpoints.db`).
+- **Google ADK Compatibility Layer**: `app/workflow.py` and `app/agent.py` preserve the ADK 2 `Workflow` and `App` surface (`ResumabilityConfig`, `agents-cli`, and ADK specialist factories).
+- **Framework-Agnostic Business Logic**: `app/workflow_steps.py` holds all shared state transitions, policy guards, and specialist merge logic so neither orchestrator duplicates business rules or prompts.
+- **Orchestrator Switch**: Set `ACCESSPILOT_ORCHESTRATOR=langgraph` (default) or `ACCESSPILOT_ORCHESTRATOR=adk`.
+
+### Multi-Agent Responsibilities
+
+1. **Accessibility Scanning Agent** (`app/services/scanner.py`, `scanner/src/scan.mjs`): Renders routes in Playwright and runs axe-core + focused WCAG checks, capturing selectors, DOM snippets, and screenshots.
+2. **Accessibility Diagnosis & Codebase Investigation Agents** (`auditor` + `investigator`, `app/services/mapper.py`): Explain root causes, map violations to exact source files/lines, and rank confidence.
+3. **Repair Planning Agent** (`planner`, `app/services/repair.py`): Groups related barriers by file/root cause, orders dependencies, and separates automatic repairs from human-review items.
+4. **Automatic Code Repair Agent** (`repairer`, `app/services/repair.py`): Generates minimal patches and applies conservative HTML/CSS/JSX/TSX/Vue/Svelte edits inside `.accesspilot/workspaces/<run-id>`.
+5. **Verification & Regression Agent** (`verifier`, `app/services/verification.py`): Re-scans repaired pages, executes allowed checks, compares fingerprints, and assigns `repaired_and_verified`, `repair_attempted_verification_failed`, `requires_human_review`, or `not_automatically_repairable`.
+6. **Human Approval & Safe Integration** (`app/services/integration.py`, `app/services/git_service.py`): Supports dry-run approval, revision loops, rejection, optional GitHub PR publication, and backup/rollback-protected local source integration.
+7. **Continuous Monitoring Agent** (`app/services/monitoring.py`): Runs scheduled background scans persisted in SQLite, detects new/resolved/recurring/escalated/regressed violations, and generates alerts.
+
+### SQLite Persistence & Database Setup
+
+`app/db.py` initializes `.accesspilot/accesspilot.db` automatically via `aiosqlite` (WAL mode + foreign keys) on server startup, persisting `assessment_runs`, `run_events`, `findings`, `source_mappings`, `repair_plans`, `file_changes`, `verification_reports`, `approval_records`, `monitoring_targets`, `monitoring_executions`, and `monitoring_alerts`. No API keys or secrets are ever stored in SQLite.
+
+### Additional API Endpoints
+
+- `GET /api/overview` — Aggregate compliance metrics, severity breakdown, and alert counts
+- `GET /api/runs` — List persisted assessment runs across restarts
+- `GET /api/runs/{run_id}/diagnosis` — Findings with root causes and source locations
+- `GET /api/runs/{run_id}/changes` — Original source, modified working copy, diffs, and verification status
+- `GET /api/runs/{run_id}/approvals` — Approval audit history
+- `POST /api/runs/{run_id}/rollback` — Roll back approved local integration using pre-integration backup
+- `POST /api/monitoring/targets`, `GET /api/monitoring/targets`, `PATCH /api/monitoring/targets/{id}`
+- `POST /api/monitoring/targets/{id}/start|pause|resume|stop|scan`
+- `GET /api/monitoring/targets/{id}/history|comparison`
+- `GET /api/monitoring/alerts`, `POST /api/monitoring/alerts/{id}/acknowledge`
+
+### Windows Installation & Startup Commands
+
+```powershell
+# 1. Create/activate virtual environment and install dependencies
+.venv\Scripts\python.exe -m pip list  # or: uv pip install --python .venv\Scripts\python.exe -e .
+
+# 2. Install scanner & frontend dependencies
+cd scanner; npm install; npx playwright install chromium; cd ..
+cd frontend; npm install; npm run build; cd ..
+
+# 3. Copy environment template (never commit secrets)
+copy .env.example .env
+
+# 4. Start backend (serves API + built React UI on http://127.0.0.1:8000)
+$env:ACCESSPILOT_DETERMINISTIC_SPECIALISTS="true"
+.venv\Scripts\python.exe -m uvicorn app.fast_api_app:app --host 127.0.0.1 --port 8000
+
+# 5. Optional frontend dev server (http://127.0.0.1:5173)
+cd frontend; npm run dev
+
+# 6. Run tests and checks
+.venv\Scripts\python.exe -m pytest -v tests/unit tests/integration
+.venv\Scripts\python.exe -m ruff check .
+cd frontend; npm run build
+```

@@ -1,4 +1,4 @@
-"""In-memory execution and resumable approval management for the local UI."""
+"""Hybrid LangGraph + ADK run manager with SQLite persistence and resumable approval."""
 
 from __future__ import annotations
 
@@ -9,12 +9,17 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from google.adk.apps import App, ResumabilityConfig
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.types import Command
 
+from app.db import get_db
+from app.langgraph_workflow import build_langgraph_workflow
 from app.providers import LLMConfig, LLMProvider
 from app.schemas import (
     AccessPilotRequest,
@@ -28,7 +33,9 @@ from app.schemas import (
     WorkflowState,
     utc_now,
 )
+from app.services.integration import local_integration_service
 from app.services.safety import redact_text, validate_editable_path
+from app.settings import get_settings
 from app.workflow import build_accesspilot_workflow
 
 logger = logging.getLogger("accesspilot.ai")
@@ -39,7 +46,10 @@ class RunRecord:
     run_id: str
     request: AccessPilotRequest
     state: WorkflowState
-    runner: Runner
+    orchestrator: Literal["langgraph", "adk"]
+    llm_config: LLMConfig
+    deterministic: bool
+    runner: Runner | None = None
     events: list[RunEvent] = field(default_factory=list)
     interrupt_id: str | None = None
     task: asyncio.Task[None] | None = None
@@ -52,8 +62,15 @@ class RunManager:
         self._runs: dict[str, RunRecord] = {}
         self._lock = asyncio.Lock()
 
+    def _resolve_orchestrator(self) -> Literal["langgraph", "adk"]:
+        raw = os.getenv("ACCESSPILOT_ORCHESTRATOR", "").strip().lower()
+        if raw in {"langgraph", "adk"}:
+            return raw  # type: ignore[return-value]
+        return get_settings().orchestrator
+
     async def create(self, request: AccessPilotRequest) -> RunAccepted:
         run_id = uuid.uuid4().hex
+        orchestrator = self._resolve_orchestrator()
         explicitly_deterministic = request.llm_provider is LlmProviderName.DETERMINISTIC
         forced_deterministic = _truthy(
             os.getenv("ACCESSPILOT_DETERMINISTIC_SPECIALISTS")
@@ -85,39 +102,45 @@ class RunManager:
                 specialist_mode = "deterministic_fallback"
             else:
                 specialist_mode = "llm"
+
         logger.info(
-            "event=ai_run_routing run_id=%s provider=%s model=%s mode=%s",
+            "event=ai_run_routing run_id=%s orchestrator=%s provider=%s model=%s mode=%s",
             run_id,
+            orchestrator,
             provider_name,
             model_name,
             specialist_mode,
         )
-        workflow = build_accesspilot_workflow(
-            llm_config=llm_config,
-            deterministic_specialists=deterministic,
-        )
-        adk_app = App(
-            name="app",
-            root_agent=workflow,
-            resumability_config=ResumabilityConfig(is_resumable=True),
-        )
-        await self._session_service.create_session(
-            app_name="app", user_id="local-reviewer", session_id=run_id
-        )
-        runner = Runner(app=adk_app, session_service=self._session_service)
+
+        runner: Runner | None = None
+        if orchestrator == "adk":
+            workflow = build_accesspilot_workflow(
+                llm_config=llm_config,
+                deterministic_specialists=deterministic,
+            )
+            adk_app = App(
+                name="app",
+                root_agent=workflow,
+                resumability_config=ResumabilityConfig(is_resumable=True),
+            )
+            await self._session_service.create_session(
+                app_name="app", user_id="local-reviewer", session_id=run_id
+            )
+            runner = Runner(app=adk_app, session_service=self._session_service)
+
         initial = WorkflowState(
             run_id=run_id,
             request=request,
             status=RunStatus.QUEUED,
+            orchestrator=orchestrator,
         )
         initial.messages.append(
             WorkflowMessage(
                 level="info",
                 stage="intake",
                 text=(
-                    "AI routing: "
-                    f"provider={provider_name}, "
-                    f"model={model_name}, mode={specialist_mode}."
+                    f"Orchestrator={orchestrator}; AI routing: "
+                    f"provider={provider_name}, model={model_name}, mode={specialist_mode}."
                 ),
             )
         )
@@ -142,9 +165,18 @@ class RunManager:
                     ),
                 )
             )
-        record = RunRecord(run_id=run_id, request=request, state=initial, runner=runner)
+        record = RunRecord(
+            run_id=run_id,
+            request=request,
+            state=initial,
+            orchestrator=orchestrator,
+            llm_config=llm_config,
+            deterministic=deterministic,
+            runner=runner,
+        )
         async with self._lock:
             self._runs[run_id] = record
+        await get_db().save_run(record.state, record.events)
         record.task = asyncio.create_task(self._start(record))
         return RunAccepted(
             run_id=run_id,
@@ -152,18 +184,69 @@ class RunManager:
             poll_url=f"/api/runs/{run_id}",
         )
 
-    def snapshot(self, run_id: str) -> RunSnapshot:
-        record = self._require(run_id)
-        return RunSnapshot(
-            state=record.state.model_copy(deep=True),
-            events=[event.model_copy(deep=True) for event in record.events],
-        )
+    async def snapshot(self, run_id: str) -> RunSnapshot:
+        record = self._runs.get(run_id)
+        if record is not None:
+            return RunSnapshot(
+                state=record.state.model_copy(deep=True),
+                events=[event.model_copy(deep=True) for event in record.events],
+            )
+        persisted = await get_db().get_run(run_id)
+        if persisted is None:
+            raise KeyError(f"Unknown run: {run_id}")
+        return persisted
 
-    def state(self, run_id: str) -> WorkflowState:
-        return self._require(run_id).state
+    async def state(self, run_id: str) -> WorkflowState:
+        snap = await self.snapshot(run_id)
+        return snap.state
+
+    async def _get_or_restore_record(self, run_id: str) -> RunRecord:
+        record = self._runs.get(run_id)
+        if record is not None:
+            return record
+        persisted = await get_db().get_run(run_id)
+        if persisted is None:
+            raise KeyError(f"Unknown run: {run_id}")
+        state = persisted.state
+        if state.orchestrator != "langgraph":
+            raise ValueError(
+                "ADK in-memory run cannot be resumed after restart; start a new run or use LangGraph"
+            )
+        explicitly_deterministic = (
+            state.request.llm_provider is LlmProviderName.DETERMINISTIC
+        )
+        forced = _truthy(os.getenv("ACCESSPILOT_DETERMINISTIC_SPECIALISTS"))
+        configured = (
+            False
+            if explicitly_deterministic
+            else _provider_configured(state.request)
+        )
+        llm_config = LLMConfig.from_env()
+        if not explicitly_deterministic:
+            llm_config = llm_config.model_copy(
+                update={"provider": LLMProvider(state.request.llm_provider.value)}
+            )
+        interrupt_id = (
+            f"pr_{state.run_id}_{state.verification.diff_sha256[:12]}"
+            if state.verification
+            else None
+        )
+        record = RunRecord(
+            run_id=state.run_id,
+            request=state.request,
+            state=state,
+            orchestrator="langgraph",
+            llm_config=llm_config,
+            deterministic=explicitly_deterministic or forced or not configured,
+            events=list(persisted.events),
+            interrupt_id=interrupt_id,
+        )
+        async with self._lock:
+            self._runs[run_id] = record
+        return record
 
     async def approve(self, run_id: str, approval: ApprovalRequest) -> RunSnapshot:
-        record = self._require(run_id)
+        record = await self._get_or_restore_record(run_id)
         async with record.lock:
             if (
                 record.state.status != RunStatus.WAITING_FOR_APPROVAL
@@ -191,57 +274,181 @@ class RunManager:
                     raise ValueError(
                         "A reviewed source file changed after verification"
                     )
-            response = types.Content(
+
+            record.state.status = RunStatus.RUNNING
+            await get_db().save_run(record.state, record.events)
+
+            if record.orchestrator == "langgraph":
+                record.task = asyncio.create_task(
+                    self._drive_langgraph(
+                        record,
+                        Command(resume=approval.model_dump(mode="json")),
+                    )
+                )
+            else:
+                response = types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_function_response(
+                            name="adk_request_input",
+                            response=approval.model_dump(mode="json"),
+                        )
+                    ],
+                )
+                response.parts[0].function_response.id = record.interrupt_id
+                record.task = asyncio.create_task(self._drive_adk(record, response))
+        return await self.snapshot(run_id)
+
+    async def rollback(self, run_id: str) -> RunSnapshot:
+        record = await self._get_or_restore_record(run_id)
+        async with record.lock:
+            updated_approval = local_integration_service.rollback(record.state)
+            record.state.approval = updated_approval
+            record.state.updated_at = utc_now()
+            record.state.messages.append(
+                WorkflowMessage(
+                    level="warning",
+                    stage="rollback",
+                    text="Local source integration was rolled back from backup.",
+                )
+            )
+            record.events.append(
+                RunEvent(
+                    sequence=len(record.events) + 1,
+                    run_id=record.run_id,
+                    stage="rollback",
+                    status=record.state.status,
+                    message="Approved local integration rolled back to pre-integration backup.",
+                )
+            )
+            await get_db().save_run(record.state, record.events)
+            await get_db().mark_approval_rolled_back(record.run_id)
+        return await self.snapshot(run_id)
+
+    async def _start(self, record: RunRecord) -> None:
+        if record.orchestrator == "langgraph":
+            initial_input: dict[str, Any] = {
+                "run_id": record.run_id,
+                "request": record.request.model_dump(mode="json"),
+                "workflow_state": record.state.model_dump(mode="json"),
+            }
+            await self._drive_langgraph(record, initial_input)
+        else:
+            message = types.Content(
                 role="user",
                 parts=[
-                    types.Part.from_function_response(
-                        name="adk_request_input",
-                        response=approval.model_dump(mode="json"),
+                    types.Part.from_text(
+                        text=json.dumps(record.request.model_dump(mode="json"))
                     )
                 ],
             )
-            # google-genai's convenience constructor does not expose the function
-            # call id, but ADK resumability requires it to bind the exact interrupt.
-            response.parts[0].function_response.id = record.interrupt_id
-            record.state.status = RunStatus.RUNNING
-            record.task = asyncio.create_task(self._drive(record, response))
-        return self.snapshot(run_id)
+            await self._drive_adk(record, message)
 
-    async def _start(self, record: RunRecord) -> None:
-        message = types.Content(
-            role="user",
-            parts=[
-                types.Part.from_text(
-                    text=json.dumps(record.request.model_dump(mode="json"))
+    async def _drive_langgraph(self, record: RunRecord, graph_input: Any) -> None:
+        checkpoint_path = str(get_settings().checkpoint_db_path)
+        config = {
+            "configurable": {"thread_id": record.run_id},
+            "recursion_limit": 120,
+        }
+        prev_approval = record.state.approval
+        try:
+            async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as checkpointer:
+                graph = build_langgraph_workflow(
+                    llm_config=record.llm_config,
+                    deterministic_specialists=record.deterministic,
+                    checkpointer=checkpointer,
                 )
-            ],
-        )
-        await self._drive(record, message)
+                async for chunk in graph.astream(
+                    graph_input,
+                    config=config,
+                    stream_mode="values",
+                ):
+                    if not isinstance(chunk, dict):
+                        continue
+                    raw_state = chunk.get("workflow_state")
+                    if isinstance(raw_state, dict):
+                        next_state = WorkflowState.model_validate(raw_state)
+                        changed_stage = (
+                            next_state.stage != record.state.stage
+                            or next_state.status != record.state.status
+                            or len(next_state.messages) != len(record.state.messages)
+                        )
+                        record.state = next_state
+                        if changed_stage:
+                            msg = (
+                                record.state.messages[-1].text
+                                if record.state.messages
+                                else record.state.stage
+                            )
+                            record.events.append(
+                                RunEvent(
+                                    sequence=len(record.events) + 1,
+                                    run_id=record.run_id,
+                                    stage=record.state.stage,
+                                    status=record.state.status,
+                                    message=redact_text(msg, limit=1000),
+                                )
+                            )
+                    if "__interrupt__" in chunk:
+                        interrupts = chunk["__interrupt__"]
+                        if isinstance(interrupts, (list, tuple)) and interrupts:
+                            payload = getattr(interrupts[0], "value", {}) or {}
+                            record.interrupt_id = str(
+                                payload.get("interrupt_id")
+                                or getattr(interrupts[0], "id", "")
+                                or f"pr_{record.run_id}"
+                            )
+                        record.state.status = RunStatus.WAITING_FOR_APPROVAL
+                        record.events.append(
+                            RunEvent(
+                                sequence=len(record.events) + 1,
+                                run_id=record.run_id,
+                                stage="human_approval",
+                                status=RunStatus.WAITING_FOR_APPROVAL,
+                                message="Human approval is required before integration or publication.",
+                            )
+                        )
+                    await get_db().save_run(record.state, record.events)
+            if record.state.approval and record.state.approval != prev_approval:
+                await get_db().record_approval(record.run_id, record.state.approval)
+        except Exception as exc:
+            await self._record_failure(record, exc)
 
-    async def _drive(self, record: RunRecord, message: types.Content) -> None:
+    async def _drive_adk(self, record: RunRecord, message: types.Content) -> None:
+        if record.runner is None:
+            raise RuntimeError("ADK runner is not initialized")
+        prev_approval = record.state.approval
         try:
             async for event in record.runner.run_async(
                 user_id="local-reviewer",
                 session_id=record.run_id,
                 new_message=message,
             ):
-                self._consume_event(record, event)
+                self._consume_adk_event(record, event)
+                await get_db().save_run(record.state, record.events)
+            if record.state.approval and record.state.approval != prev_approval:
+                await get_db().record_approval(record.run_id, record.state.approval)
         except Exception as exc:
-            record.state.status = RunStatus.FAILED
-            record.state.stage = "failed"
-            record.state.error = redact_text(str(exc), limit=2000)
-            record.state.updated_at = utc_now()
-            record.events.append(
-                RunEvent(
-                    sequence=len(record.events) + 1,
-                    run_id=record.run_id,
-                    stage="failed",
-                    status=RunStatus.FAILED,
-                    message=record.state.error or type(exc).__name__,
-                )
-            )
+            await self._record_failure(record, exc)
 
-    def _consume_event(self, record: RunRecord, event) -> None:
+    async def _record_failure(self, record: RunRecord, exc: Exception) -> None:
+        logger.exception("Run %s failed", record.run_id)
+        record.state.status = RunStatus.FAILED
+        record.state.stage = "failed"
+        record.state.error = redact_text(str(exc), limit=2000)
+        record.state.updated_at = utc_now()
+        record.events.append(
+            RunEvent(
+                sequence=len(record.events) + 1,
+                run_id=record.run_id,
+                stage="failed",
+                status=RunStatus.FAILED,
+                message=record.state.error or type(exc).__name__,
+            )
+        )
+        await get_db().save_run(record.state, record.events)
+
+    def _consume_adk_event(self, record: RunRecord, event) -> None:
         state_delta = getattr(event.actions, "state_delta", {}) or {}
         if isinstance(state_delta.get("workflow_state"), dict):
             record.state = WorkflowState.model_validate(state_delta["workflow_state"])
@@ -268,12 +475,6 @@ class RunManager:
                     message=message,
                 )
             )
-
-    def _require(self, run_id: str) -> RunRecord:
-        try:
-            return self._runs[run_id]
-        except KeyError as exc:
-            raise KeyError(f"Unknown run: {run_id}") from exc
 
 
 def _event_message(event, state: WorkflowState) -> str:

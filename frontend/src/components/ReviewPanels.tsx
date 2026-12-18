@@ -1,6 +1,13 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
-import type { ApprovalDecision, ApprovalRequest, RunView } from "../types";
+import { getRunApprovals, getRunChanges, rollbackRun } from "../api";
+import type {
+  ApprovalDecision,
+  ApprovalRecord,
+  ApprovalRequest,
+  ChangedFile,
+  RunView,
+} from "../types";
 import {
   AlertIcon,
   CheckIcon,
@@ -121,31 +128,154 @@ function TestStatusIcon({ status }: { status: string }) {
   return <span aria-hidden="true">–</span>;
 }
 
+function SideBySideViewer({ file }: { file: ChangedFile }) {
+  const [viewMode, setViewMode] = useState<"split" | "diff">(
+    file.originalContent && file.modifiedContent ? "split" : "diff",
+  );
+  const originalLines = (file.originalContent ?? "").split("\n");
+  const modifiedLines = (file.modifiedContent ?? "").split("\n");
+
+  return (
+    <div className="code-viewer-box">
+      <div className="code-viewer-bar">
+        <div>
+          <code>{file.path}</code>
+          {file.verificationStatus ? (
+            <span className={`issue-verification-badge ver-${file.verificationStatus}`}>
+              {pretty(file.verificationStatus)}
+            </span>
+          ) : null}
+        </div>
+        <div className="code-viewer-tabs" role="tablist" aria-label={`View mode for ${file.path}`}>
+          {file.originalContent && file.modifiedContent ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "split"}
+              className={`button button-sm ${viewMode === "split" ? "button-primary" : "button-secondary"}`}
+              onClick={() => setViewMode("split")}
+            >
+              Side-by-side
+            </button>
+          ) : null}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "diff"}
+            className={`button button-sm ${viewMode === "diff" ? "button-primary" : "button-secondary"}`}
+            onClick={() => setViewMode("diff")}
+          >
+            Unified diff
+          </button>
+        </div>
+      </div>
+      {file.summary ? <p className="code-viewer-summary">{file.summary}</p> : null}
+
+      {viewMode === "split" && file.originalContent && file.modifiedContent ? (
+        <div className="split-code-grid">
+          <div className="split-code-pane">
+            <header>Original source</header>
+            <pre>
+              <code>
+                {originalLines.map((line, i) => (
+                  <span key={`orig-${i}`} className="code-line">
+                    <span className="line-num">{i + 1}</span>
+                    <span>{line}</span>
+                  </span>
+                ))}
+              </code>
+            </pre>
+          </div>
+          <div className="split-code-pane">
+            <header>Modified working copy</header>
+            <pre>
+              <code>
+                {modifiedLines.map((line, i) => (
+                  <span key={`mod-${i}`} className="code-line">
+                    <span className="line-num">{i + 1}</span>
+                    <span>{line}</span>
+                  </span>
+                ))}
+              </code>
+            </pre>
+          </div>
+        </div>
+      ) : (
+        <pre className="unified-diff-pre">
+          <code>{file.diff || "No diff available."}</code>
+        </pre>
+      )}
+    </div>
+  );
+}
+
 export function VerificationPanel({ run }: { run: RunView }) {
+  const [detailedChanges, setDetailedChanges] = useState<ChangedFile[]>([]);
+  const [selectedPath, setSelectedPath] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    if (!run.id || run.changedFiles.length === 0) {
+      setDetailedChanges([]);
+      return;
+    }
+    getRunChanges(run.id)
+      .then((files) => {
+        if (!active) return;
+        setDetailedChanges(files);
+        const firstFile = files[0];
+        if (firstFile && !files.some((f) => f.path === selectedPath)) {
+          setSelectedPath(firstFile.path);
+        }
+      })
+      .catch(() => {
+        if (active) setDetailedChanges(run.changedFiles);
+      });
+    return () => {
+      active = false;
+    };
+  }, [run.changedFiles, run.id, selectedPath]);
+
+  const files = detailedChanges.length > 0 ? detailedChanges : run.changedFiles;
+  const activeFile = files.find((f) => f.path === selectedPath) ?? files[0];
+
   return (
     <section className="workspace-panel verification-panel" aria-labelledby="verification-title">
       <header className="panel-heading">
         <div>
-          <p className="section-kicker"><span>Change evidence</span></p>
-          <h2 id="verification-title">Diff & test summary</h2>
-          <p>Only changes and commands associated with this run are shown.</p>
+          <p className="section-kicker"><span>Change evidence & code repair viewer</span></p>
+          <h2 id="verification-title">Diff, Source Comparison & Test Summary</h2>
+          <p>Original vs. modified working-copy files and verification checks for this run.</p>
         </div>
       </header>
 
       <div className="verification-block">
-        <h3>Changed files <span>{run.changedFiles.length}</span></h3>
-        {run.changedFiles.length > 0 ? (
-          <ul className="changed-file-list">
-            {run.changedFiles.map((file) => (
-              <li key={file.path}>
-                <FileCodeIcon />
-                <span><code>{file.path}</code>{file.summary ? <small>{file.summary}</small> : null}</span>
-                <span className="line-delta" aria-label={`${file.additions ?? 0} additions and ${file.deletions ?? 0} deletions`}>
-                  <b>+{file.additions ?? 0}</b> <i>−{file.deletions ?? 0}</i>
-                </span>
-              </li>
-            ))}
-          </ul>
+        <h3>Changed files <span>{files.length}</span></h3>
+        {files.length > 0 ? (
+          <>
+            <ul className="changed-file-list">
+              {files.map((file) => (
+                <li
+                  key={file.path}
+                  className={activeFile?.path === file.path ? "is-active-file" : ""}
+                >
+                  <FileCodeIcon />
+                  <button
+                    type="button"
+                    className="file-select-button"
+                    onClick={() => setSelectedPath(file.path)}
+                  >
+                    <code>{file.path}</code>
+                    {file.summary ? <small>{file.summary}</small> : null}
+                  </button>
+                  <span className="line-delta" aria-label={`${file.additions ?? 0} additions and ${file.deletions ?? 0} deletions`}>
+                    <b>+{file.additions ?? 0}</b> <i>−{file.deletions ?? 0}</i>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {activeFile ? <SideBySideViewer file={activeFile} /> : null}
+          </>
         ) : (
           <p className="inline-empty">No source files have changed yet.</p>
         )}
@@ -153,7 +283,7 @@ export function VerificationPanel({ run }: { run: RunView }) {
 
       {run.diffSummary ? (
         <details className="diff-details">
-          <summary>Read diff summary</summary>
+          <summary>Read full combined diff</summary>
           <pre><code>{run.diffSummary}</code></pre>
         </details>
       ) : null}
@@ -186,22 +316,50 @@ interface PrReviewPanelProps {
   run: RunView;
   submitting: boolean;
   onDecision: (request: ApprovalRequest) => Promise<void>;
+  onRollback?: () => Promise<void>;
 }
 
-export function PrReviewPanel({ run, submitting, onDecision }: PrReviewPanelProps) {
+export function PrReviewPanel({
+  run,
+  submitting,
+  onDecision,
+  onRollback,
+}: PrReviewPanelProps) {
   const formId = useId();
   const decisionPanel = useRef<HTMLDivElement>(null);
   const [decision, setDecision] = useState<ApprovalDecision | null>(null);
   const [comment, setComment] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [integrateLocal, setIntegrateLocal] = useState(false);
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const draft = run.prDraft;
   const prUrl = safeUrl(draft?.url);
   const approvalBoundToDiff = Boolean(run.diffHash);
   const remotePublicationRequested = run.remotePublicationRequested;
+  const localIntegrationEligible =
+    !remotePublicationRequested &&
+    run.targetKind === "local_repository" &&
+    run.target !== "sample://vulnerable-app";
+
+  useEffect(() => {
+    let active = true;
+    if (!run.id) return;
+    getRunApprovals(run.id)
+      .then((list) => {
+        if (active) setApprovals(list);
+      })
+      .catch(() => {
+        if (active) setApprovals([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [run.approvalDecision, run.approval?.rolledBack, run.id]);
 
   const chooseDecision = (nextDecision: ApprovalDecision) => {
     setDecision(nextDecision);
     setConfirmed(false);
+    setIntegrateLocal(false);
     window.requestAnimationFrame(() => decisionPanel.current?.focus());
   };
 
@@ -215,10 +373,12 @@ export function PrReviewPanel({ run, submitting, onDecision }: PrReviewPanelProp
       decision,
       reviewer_note: comment.trim() || undefined,
       expected_diff_sha256: run.diffHash || "",
+      integrate_local_source: decision === "approve" && integrateLocal,
     });
     setDecision(null);
     setComment("");
     setConfirmed(false);
+    setIntegrateLocal(false);
   };
 
   const confirmationTitle =
@@ -376,6 +536,20 @@ export function PrReviewPanel({ run, submitting, onDecision }: PrReviewPanelProp
                 />
               </div>
 
+              {decision === "approve" && localIntegrationEligible ? (
+                <label className="confirmation-check">
+                  <input
+                    type="checkbox"
+                    checked={integrateLocal}
+                    onChange={(event) => setIntegrateLocal(event.target.checked)}
+                  />
+                  <span>
+                    Integrate approved changes into the authorized local repository (creates
+                    automatic backup and supports rollback).
+                  </span>
+                </label>
+              ) : null}
+
               {decision === "approve" ? (
                 <label className="confirmation-check">
                   <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
@@ -419,6 +593,41 @@ export function PrReviewPanel({ run, submitting, onDecision }: PrReviewPanelProp
             Verification must finish before the reviewed diff can be approved, revised, or rejected.
           </p>
         </div>
+      ) : null}
+
+      {run.approval?.rollbackAvailable && !run.approval.rolledBack && onRollback ? (
+        <div className="rollback-bar">
+          <p>
+            <strong>Local integration applied</strong>
+            Pre-integration backup preserved. Restore original files if needed.
+          </p>
+          <button
+            className="button button-danger button-sm"
+            type="button"
+            disabled={submitting}
+            onClick={() => void onRollback()}
+          >
+            Rollback local integration
+          </button>
+        </div>
+      ) : null}
+
+      {approvals.length > 0 ? (
+        <details className="diff-details approval-audit">
+          <summary>Approval audit history ({approvals.length})</summary>
+          <ul className="audit-list">
+            {approvals.map((entry, idx) => (
+              <li key={`${entry.decidedAt}-${idx}`}>
+                <strong>{pretty(entry.decision)}</strong>
+                {entry.integrationMode ? ` · ${entry.integrationMode}` : ""}
+                {entry.integrationStatus ? ` (${entry.integrationStatus})` : ""}
+                {" · "}
+                <code>{entry.diffSha256.slice(0, 12)}</code>
+                {entry.reviewerNote ? <small>Note: {entry.reviewerNote}</small> : null}
+              </li>
+            ))}
+          </ul>
+        </details>
       ) : null}
     </section>
   );

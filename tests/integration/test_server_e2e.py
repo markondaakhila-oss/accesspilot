@@ -1,6 +1,7 @@
 import os
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -32,7 +33,7 @@ def server() -> Iterator[str]:
     )
     process = subprocess.Popen(
         [
-            str(ROOT / ".venv" / "bin" / "python"),
+            sys.executable,
             "-m",
             "uvicorn",
             "app.fast_api_app:app",

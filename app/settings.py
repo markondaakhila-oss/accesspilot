@@ -6,6 +6,8 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+from typing import Literal
+
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -29,6 +31,12 @@ class AccessPilotSettings(BaseSettings):
 
     workspace_root: Path = RUNTIME_ROOT / ".accesspilot" / "workspaces"
     artifact_root: Path = RUNTIME_ROOT / ".accesspilot" / "artifacts"
+    database_path: Path = RUNTIME_ROOT / ".accesspilot" / "accesspilot.db"
+    checkpoint_db_path: Path = RUNTIME_ROOT / ".accesspilot" / "checkpoints.db"
+    backup_root: Path = RUNTIME_ROOT / ".accesspilot" / "backups"
+    orchestrator: Literal["langgraph", "adk"] = "langgraph"
+    monitoring_poll_seconds: float = Field(default=2.0, ge=0.2, le=60.0)
+    monitoring_max_retries: int = Field(default=2, ge=0, le=5)
     max_repair_rounds: int = Field(default=3, ge=1, le=5)
     command_timeout_seconds: int = Field(default=180, ge=5, le=1800)
     scanner_timeout_seconds: int = Field(default=60, ge=5, le=300)
@@ -44,7 +52,7 @@ class AccessPilotSettings(BaseSettings):
     allow_private_network_targets: bool = False
     allowed_source_roots: str = str(RUNTIME_ROOT)
 
-    @field_validator("workspace_root", "artifact_root", mode="after")
+    @field_validator("workspace_root", "artifact_root", "database_path", "checkpoint_db_path", "backup_root", mode="after")
     @classmethod
     def make_absolute(cls, value: Path) -> Path:
         if not value.is_absolute():
@@ -79,6 +87,9 @@ class AccessPilotSettings(BaseSettings):
     def ensure_runtime_directories(self) -> None:
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         self.artifact_root.mkdir(parents=True, exist_ok=True)
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.backup_root.mkdir(parents=True, exist_ok=True)
 
 
 @lru_cache

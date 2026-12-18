@@ -88,6 +88,19 @@ class FixStatus(StrEnum):
     REGRESSION = "regression"
 
 
+class IssueVerificationStatus(StrEnum):
+    REPAIRED_AND_VERIFIED = "repaired_and_verified"
+    REPAIR_ATTEMPTED_VERIFICATION_FAILED = "repair_attempted_verification_failed"
+    REQUIRES_HUMAN_REVIEW = "requires_human_review"
+    NOT_AUTOMATICALLY_REPAIRABLE = "not_automatically_repairable"
+
+
+class MonitoringStatus(StrEnum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    STOPPED = "stopped"
+
+
 class AccessPilotRequest(BaseModel):
     """Validated intake accepted by both the graph and REST API."""
 
@@ -244,6 +257,8 @@ class AccessibilityIssue(BaseModel):
     tags: list[str] = Field(default_factory=list)
     source_locations: list[SourceLocation] = Field(default_factory=list)
     status: FixStatus = FixStatus.OPEN
+    verification_status: IssueVerificationStatus | None = None
+    root_cause: str | None = None
 
 
 class SourceMapping(BaseModel):
@@ -286,6 +301,9 @@ class FileChange(BaseModel):
     additions: int = 0
     deletions: int = 0
     diff: str = ""
+    original_content: str | None = None
+    modified_content: str | None = None
+    verification_status: IssueVerificationStatus | None = None
 
 
 class PatchProposal(BaseModel):
@@ -349,12 +367,18 @@ class ApprovalRecord(BaseModel):
     publication_fingerprint: str
     decided_at: datetime = Field(default_factory=utc_now)
     reviewer_note: str | None = None
+    integration_mode: Literal["remote_pr", "local_source", "dry_run"] | None = None
+    integration_status: str | None = None
+    backup_path: str | None = None
+    rollback_available: bool = False
+    rolled_back: bool = False
 
 
 class ApprovalRequest(BaseModel):
     decision: ApprovalDecision
     expected_diff_sha256: str
     reviewer_note: str | None = Field(default=None, max_length=2000)
+    integrate_local_source: bool = False
 
 
 class WorkflowMessage(BaseModel):
@@ -362,6 +386,15 @@ class WorkflowMessage(BaseModel):
     stage: str
     text: str
     at: datetime = Field(default_factory=utc_now)
+
+
+class AgentExecutionStep(BaseModel):
+    agent_name: str
+    stage: str
+    status: Literal["pending", "running", "completed", "failed", "skipped"] = "pending"
+    progress: int = Field(default=0, ge=0, le=100)
+    output_summary: str = ""
+    updated_at: datetime = Field(default_factory=utc_now)
 
 
 class WorkflowState(BaseModel):
@@ -396,6 +429,8 @@ class WorkflowState(BaseModel):
     diff_fingerprints: list[str] = Field(default_factory=list)
     unresolved_issue_ids: list[str] = Field(default_factory=list)
     messages: list[WorkflowMessage] = Field(default_factory=list)
+    agent_steps: list[AgentExecutionStep] = Field(default_factory=list)
+    orchestrator: Literal["langgraph", "adk"] = "langgraph"
     error: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -441,6 +476,7 @@ class PublicConfig(BaseModel):
     local_execution_enabled: bool = False
     dependency_install_enabled: bool = False
     remote_mutations_enabled: bool = False
+    orchestrator: Literal["langgraph", "adk"] = "langgraph"
 
 
 class FinalReport(BaseModel):
@@ -462,3 +498,120 @@ class UrlReference(BaseModel):
     """Small strict URL wrapper used by preview/artifact endpoints."""
 
     url: HttpUrl
+
+
+
+class RunSummary(BaseModel):
+    run_id: str
+    status: RunStatus
+    stage: str
+    orchestrator: Literal["langgraph", "adk"] = "langgraph"
+    target: str
+    wcag_level: WcagLevel
+    llm_provider: LlmProviderName
+    baseline_issue_count: int = 0
+    fixed_issue_count: int = 0
+    remaining_issue_count: int = 0
+    changed_file_count: int = 0
+    verification_passed: bool | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SeverityBreakdown(BaseModel):
+    critical: int = 0
+    serious: int = 0
+    moderate: int = 0
+    minor: int = 0
+    unknown: int = 0
+
+
+class OverviewMetrics(BaseModel):
+    total_assessments: int = 0
+    total_issues: int = 0
+    severity_breakdown: SeverityBreakdown = Field(default_factory=SeverityBreakdown)
+    verified_repairs: int = 0
+    unresolved_issues: int = 0
+    compliance_progress_pct: float = 0.0
+    active_monitors: int = 0
+    unacknowledged_alerts: int = 0
+
+
+class MonitoringTargetCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+    target: str = Field(min_length=1, max_length=2048)
+    routes: list[str] = Field(default_factory=lambda: ["/"], max_length=50)
+    wcag_level: WcagLevel = WcagLevel.AA
+    frequency_seconds: int = Field(default=300, ge=5, le=86400)
+    allow_private_network: bool = False
+
+
+class MonitoringTargetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    routes: list[str] | None = Field(default=None, max_length=50)
+    wcag_level: WcagLevel | None = None
+    frequency_seconds: int | None = Field(default=None, ge=5, le=86400)
+    allow_private_network: bool | None = None
+
+
+class MonitoringComparison(BaseModel):
+    new_issue_ids: list[str] = Field(default_factory=list)
+    resolved_issue_ids: list[str] = Field(default_factory=list)
+    recurring_issue_ids: list[str] = Field(default_factory=list)
+    persistent_issue_ids: list[str] = Field(default_factory=list)
+    severity_escalated_ids: list[str] = Field(default_factory=list)
+    regressed_after_repair_ids: list[str] = Field(default_factory=list)
+
+
+class MonitoringTarget(BaseModel):
+    target_id: str
+    name: str
+    target: str
+    routes: list[str] = Field(default_factory=list)
+    wcag_level: WcagLevel = WcagLevel.AA
+    frequency_seconds: int = 300
+    status: MonitoringStatus = MonitoringStatus.ACTIVE
+    allow_private_network: bool = False
+    last_scan_at: datetime | None = None
+    next_scan_at: datetime | None = None
+    last_run_status: str | None = None
+    last_error: str | None = None
+    consecutive_failures: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class MonitoringExecution(BaseModel):
+    execution_id: str
+    target_id: str
+    status: Literal["running", "completed", "failed"]
+    started_at: datetime
+    completed_at: datetime | None = None
+    total_issues: int = 0
+    severity_breakdown: SeverityBreakdown = Field(default_factory=SeverityBreakdown)
+    comparison: MonitoringComparison = Field(default_factory=MonitoringComparison)
+    issues: list[AccessibilityIssue] = Field(default_factory=list)
+    error: str | None = None
+
+
+class MonitoringAlert(BaseModel):
+    alert_id: str
+    target_id: str
+    execution_id: str
+    alert_type: Literal[
+        "new_violation",
+        "recurring_violation",
+        "severity_increased",
+        "regression_after_repair",
+        "scan_failed",
+    ]
+    severity: Severity = Severity.SERIOUS
+    title: str
+    message: str
+    issue_ids: list[str] = Field(default_factory=list)
+    acknowledged: bool = False
+    created_at: datetime

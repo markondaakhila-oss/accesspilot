@@ -87,8 +87,21 @@ interface IssueCardProps {
   issue: Issue;
 }
 
+function verificationLabel(status?: Issue["verificationStatus"]) {
+  if (!status) return null;
+  const labels: Record<NonNullable<Issue["verificationStatus"]>, string> = {
+    repaired_and_verified: "Repaired & verified",
+    repair_attempted_verification_failed: "Repair attempted, verification failed",
+    requires_human_review: "Requires human review",
+    not_automatically_repairable: "Not automatically repairable",
+  };
+  return labels[status];
+}
+
 function IssueCard({ issue }: IssueCardProps) {
   const screenshotUrl = safeUrl(issue.screenshotUrl);
+  const verLabel = verificationLabel(issue.verificationStatus);
+  const primaryLoc = issue.sourceLocations?.[0];
   return (
     <details className={`issue-card severity-${issue.severity}`}>
       <summary className="issue-summary">
@@ -103,11 +116,28 @@ function IssueCard({ issue }: IssueCardProps) {
               {["unresolved", "regression"].includes(issue.status) ? <AlertIcon /> : null}
               {pretty(issue.status)}
             </span>
+            {verLabel ? (
+              <span className={`issue-verification-badge ver-${issue.verificationStatus}`}>
+                {verLabel}
+              </span>
+            ) : null}
           </span>
           <span className="issue-title">{issue.title}</span>
           <span className="issue-summary-context">
+            {issue.ruleId ? (
+              <span><strong>Rule</strong> <code>{issue.ruleId}</code></span>
+            ) : null}
             <span><strong>Route</strong> <code>{issue.route}</code></span>
             <span><strong>Selector</strong> <code>{issue.selector}</code></span>
+            {primaryLoc ? (
+              <span>
+                <strong>Source</strong>{" "}
+                <code>
+                  {primaryLoc.path}
+                  {primaryLoc.line ? `:${primaryLoc.line}` : ""}
+                </code>
+              </span>
+            ) : null}
           </span>
         </span>
         <span className="issue-summary-action" aria-hidden="true">
@@ -118,6 +148,11 @@ function IssueCard({ issue }: IssueCardProps) {
 
       <div className="issue-card-body">
         <p className="issue-explanation">{issue.explanation}</p>
+        {issue.rootCause ? (
+          <p className="issue-root-cause">
+            <strong>Root cause:</strong> {issue.rootCause}
+          </p>
+        ) : null}
 
         <dl className="issue-meta">
           <div>
@@ -132,7 +167,36 @@ function IssueCard({ issue }: IssueCardProps) {
             <dt>Confidence</dt>
             <dd>{percent(issue.confidence)}</dd>
           </div>
+          {primaryLoc ? (
+            <div>
+              <dt>Source location</dt>
+              <dd>
+                <code>
+                  {primaryLoc.path}
+                  {primaryLoc.line ? `:${primaryLoc.line}` : ""}
+                </code>
+              </dd>
+            </div>
+          ) : null}
         </dl>
+
+        {issue.sourceLocations && issue.sourceLocations.length > 0 ? (
+          <div className="source-locations-block">
+            <strong>Mapped source candidates</strong>
+            <ul>
+              {issue.sourceLocations.slice(0, 3).map((loc, idx) => (
+                <li key={`${loc.path}-${idx}`}>
+                  <code>
+                    {loc.path}
+                    {loc.line ? `:${loc.line}` : ""}
+                  </code>{" "}
+                  <span>({Math.round(loc.confidence * 100)}%)</span>
+                  {loc.snippet ? <small>{loc.snippet}</small> : null}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
 
         {issue.wcag.length > 0 ? (
           <div className="tag-list" aria-label="WCAG references">

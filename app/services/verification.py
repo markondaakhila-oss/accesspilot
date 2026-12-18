@@ -11,6 +11,7 @@ from app.schemas import (
     FileChange,
     FixStatus,
     FrameworkInfo,
+    IssueVerificationStatus,
     Severity,
     VerificationReport,
 )
@@ -67,13 +68,50 @@ class VerificationService:
         fixed_ids = sorted(baseline_by_id.keys() - current_by_id.keys())
         remaining_ids = sorted(baseline_by_id.keys() & current_by_id.keys())
         regression_ids = sorted(current_by_id.keys() - baseline_by_id.keys())
+        attempted_ids = {
+            issue_id for change in changes for issue_id in change.issue_ids
+        }
         for issue_id in fixed_ids:
             baseline_by_id[issue_id].status = FixStatus.FIXED
+            baseline_by_id[issue_id].verification_status = (
+                IssueVerificationStatus.REPAIRED_AND_VERIFIED
+            )
         for issue_id in remaining_ids:
-            if baseline_by_id[issue_id].status != FixStatus.UNRESOLVED:
-                baseline_by_id[issue_id].status = FixStatus.OPEN
+            issue = baseline_by_id[issue_id]
+            was_planned = issue.status == FixStatus.PLANNED or issue_id in attempted_ids
+            if issue.status == FixStatus.UNRESOLVED:
+                issue.verification_status = (
+                    IssueVerificationStatus.NOT_AUTOMATICALLY_REPAIRABLE
+                    if not issue.source_locations
+                    else IssueVerificationStatus.REQUIRES_HUMAN_REVIEW
+                )
+            else:
+                issue.status = FixStatus.OPEN
+                issue.verification_status = (
+                    IssueVerificationStatus.REPAIR_ATTEMPTED_VERIFICATION_FAILED
+                    if was_planned
+                    else IssueVerificationStatus.REQUIRES_HUMAN_REVIEW
+                )
+            if issue_id in current_by_id:
+                current_by_id[issue_id].verification_status = issue.verification_status
         for issue_id in regression_ids:
             current_by_id[issue_id].status = FixStatus.REGRESSION
+            current_by_id[issue_id].verification_status = (
+                IssueVerificationStatus.REPAIR_ATTEMPTED_VERIFICATION_FAILED
+            )
+        fixed_set = set(fixed_ids)
+        remaining_set = set(remaining_ids)
+        for change in changes:
+            if not change.issue_ids:
+                change.verification_status = IssueVerificationStatus.REQUIRES_HUMAN_REVIEW
+            elif set(change.issue_ids) <= fixed_set:
+                change.verification_status = IssueVerificationStatus.REPAIRED_AND_VERIFIED
+            elif set(change.issue_ids) & remaining_set:
+                change.verification_status = (
+                    IssueVerificationStatus.REPAIR_ATTEMPTED_VERIFICATION_FAILED
+                )
+            else:
+                change.verification_status = IssueVerificationStatus.REQUIRES_HUMAN_REVIEW
         serious_regression = any(
             current_by_id[issue_id].severity in {Severity.CRITICAL, Severity.SERIOUS}
             for issue_id in regression_ids

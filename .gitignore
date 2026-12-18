@@ -214,3 +214,12 @@ test-results/
 *.pem
 *-key.json
 credentials*.json
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm

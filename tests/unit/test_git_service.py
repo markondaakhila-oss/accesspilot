@@ -50,13 +50,13 @@ def _prepare_repository(tmp_path: Path) -> tuple[Path, Path]:
     _git(root, "init", "-b", "main")
     _git(root, "config", "user.name", "AccessPilot Test")
     _git(root, "config", "user.email", "accesspilot@example.test")
-    (root / "index.html").write_text(_BEFORE, encoding="utf-8")
-    (root / "notes.txt").write_text("reviewed baseline\n", encoding="utf-8")
+    (root / "index.html").write_text(_BEFORE, encoding="utf-8", newline="\n")
+    (root / "notes.txt").write_text("reviewed baseline\n", encoding="utf-8", newline="\n")
     _git(root, "add", "index.html", "notes.txt")
     _git(root, "commit", "-m", "baseline")
     _git(tmp_path, "init", "--bare", str(remote))
     _git(root, "remote", "add", "origin", str(remote))
-    (root / "index.html").write_text(_AFTER, encoding="utf-8")
+    (root / "index.html").write_text(_AFTER, encoding="utf-8", newline="\n")
     return root, remote
 
 
@@ -156,7 +156,9 @@ def test_pr_draft_lists_changed_files_and_affected_routes(tmp_path: Path) -> Non
 def test_rejects_file_changed_after_review(tmp_path: Path) -> None:
     root, _ = _prepare_repository(tmp_path)
     state, approval = _reviewed_run(root)
-    (root / "index.html").write_text("tampered after approval\n", encoding="utf-8")
+    (root / "index.html").write_text(
+        "tampered after approval\n", encoding="utf-8", newline="\n"
+    )
 
     with pytest.raises(ApprovalRequired, match="changed after verification"):
         GitService().execute_pull_request(state, approval)
@@ -166,7 +168,7 @@ def test_rejects_extra_staged_file(tmp_path: Path) -> None:
     root, _ = _prepare_repository(tmp_path)
     state, approval = _reviewed_run(root)
     (root / "notes.txt").write_text(
-        "not part of the reviewed patch\n", encoding="utf-8"
+        "not part of the reviewed patch\n", encoding="utf-8", newline="\n"
     )
     _git(root, "add", "notes.txt")
 
@@ -204,17 +206,31 @@ def test_publication_suppresses_commit_and_push_hooks(
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    fake_gh = fake_bin / "gh"
-    fake_gh.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = pr ] && [ "$2" = view ]; then\n'
-        "  printf '%s\\n' '{\"url\":\"https://example.test/pull/1\"}'\n"
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    fake_gh.chmod(0o700)
+    if os.name == "nt":
+        fake_gh = fake_bin / "gh.cmd"
+        fake_gh.write_text(
+            "@echo off\r\n"
+            'if "%~1"=="pr" if "%~2"=="view" (\r\n'
+            '  echo {"url":"https://example.test/pull/1"}\r\n'
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "exit /b 1\r\n",
+            encoding="utf-8",
+            newline="\r\n",
+        )
+    else:
+        fake_gh = fake_bin / "gh"
+        fake_gh.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = pr ] && [ "$2" = view ]; then\n'
+            "  printf '%s\\n' '{\"url\":\"https://example.test/pull/1\"}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        fake_gh.chmod(0o700)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("GH_TOKEN", "test-token-must-not-reach-local-git")
 

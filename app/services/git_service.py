@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -457,7 +458,19 @@ class GitService:
         auth_home: Path | None = None,
         binary: bool = False,
     ):
-        allowed_names = {"PATH", "USER", "TMPDIR", "LANG", "LC_ALL"}
+        allowed_names = {
+            "PATH",
+            "USER",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+        }
         if not allow_auth:
             allowed_names.add("HOME")
         env = {
@@ -480,9 +493,10 @@ class GitService:
                 }
             )
         env["GIT_TERMINAL_PROMPT"] = "0"
+        executable = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
         try:
             result = subprocess.run(
-                argv,
+                [executable, *argv[1:]],
                 cwd=cwd,
                 env=env,
                 capture_output=True,

@@ -9,6 +9,7 @@ from app.schemas import (
     RiskLevel,
     WorkflowState,
 )
+from app.settings import get_settings
 from app.specialists.schemas import PlannedChangeGroup, PlannerOutput
 from app.workflow import (
     _allow_private_scan,
@@ -60,6 +61,7 @@ def test_local_execution_does_not_trust_a_caller_supplied_url(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("ACCESSPILOT_ALLOW_PRIVATE_NETWORK_TARGETS", "false")
+    get_settings.cache_clear()
     state = WorkflowState(
         request=AccessPilotRequest(
             target=str(tmp_path),
@@ -79,6 +81,7 @@ def test_managed_loopback_app_receives_only_local_scan_trust(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("ACCESSPILOT_ALLOW_PRIVATE_NETWORK_TARGETS", "false")
+    get_settings.cache_clear()
     state = WorkflowState(
         request=AccessPilotRequest(
             target=str(tmp_path),

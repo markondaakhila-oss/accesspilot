@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { createRun, getConfig, getRun, submitApproval } from "./api";
+import {
+  createRun,
+  getConfig,
+  getOverview,
+  getRun,
+  listRuns,
+  rollbackRun,
+  submitApproval,
+} from "./api";
+import { AgentTimeline } from "./components/AgentTimeline";
 import { IntakeForm } from "./components/IntakeForm";
 import {
   CheckIcon,
@@ -9,6 +18,8 @@ import {
   ShieldCheckIcon,
   SparkIcon,
 } from "./components/Icons";
+import { MonitoringPanel } from "./components/MonitoringPanel";
+import { OverviewPanel } from "./components/OverviewPanel";
 import {
   ErrorNotice,
   RunEmptyState,
@@ -25,8 +36,14 @@ import {
   PreviewPanel,
   VerificationPanel,
 } from "./components/ReviewPanels";
-import type { AppConfig, ApprovalRequest, RunRequest } from "./types";
-import type { RunView } from "./types";
+import type {
+  AppConfig,
+  ApprovalRequest,
+  OverviewMetrics,
+  RunRequest,
+  RunSummary,
+  RunView,
+} from "./types";
 
 const fallbackConfig: AppConfig = {
   providers: [
@@ -73,8 +90,13 @@ const processSteps = [
 ];
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<"assessments" | "overview" | "monitoring">("assessments");
   const [config, setConfig] = useState(fallbackConfig);
   const [run, setRun] = useState<RunView | null>(null);
+  const [overview, setOverview] = useState<OverviewMetrics | null>(null);
+  const [runHistory, setRunHistory] = useState<RunSummary[]>([]);
+  const [loadingOverview, setLoadingOverview] = useState(false);
+  const [alertCount, setAlertCount] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [submittingDecision, setSubmittingDecision] = useState(false);
@@ -83,6 +105,23 @@ export function App() {
   const [configWarning, setConfigWarning] = useState("");
   const [announcement, setAnnouncement] = useState("AccessPilot workspace ready.");
 
+  const refreshOverview = useCallback(async () => {
+    setLoadingOverview(true);
+    try {
+      const [nextOverview, nextRuns] = await Promise.all([
+        getOverview(),
+        listRuns(),
+      ]);
+      setOverview(nextOverview);
+      setRunHistory(nextRuns);
+      setAlertCount(nextOverview.unacknowledged_alerts);
+    } catch {
+      // Backend may be offline in local-defaults mode.
+    } finally {
+      setLoadingOverview(false);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     getConfig()
@@ -90,6 +129,7 @@ export function App() {
         if (active) {
           setConfig(nextConfig);
           setApiAvailable(true);
+          void refreshOverview();
         }
       })
       .catch(() => {
@@ -226,6 +266,7 @@ export function App() {
           remotePublicationRequested:
             nextRun.remotePublicationRequested || current.remotePublicationRequested,
           approvalDecision: nextRun.approvalDecision || request.decision,
+          approval: nextRun.approval || current.approval,
         };
       });
       setAnnouncement(
@@ -239,6 +280,36 @@ export function App() {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : "The review decision could not be recorded.";
+      setApiError(message);
+      setAnnouncement(message);
+    } finally {
+      setSubmittingDecision(false);
+    }
+  };
+
+  const handleSelectRun = async (runId: string) => {
+    setApiError("");
+    try {
+      const selected = await getRun(runId);
+      setRun(selected);
+      setActiveTab("assessments");
+      setAnnouncement(`Loaded run ${runId.slice(0, 8)} from persisted history.`);
+    } catch (error) {
+      setApiError(error instanceof Error ? error.message : "Could not load selected run.");
+    }
+  };
+
+  const handleRollback = async () => {
+    if (!run?.id) return;
+    setSubmittingDecision(true);
+    setApiError("");
+    try {
+      const nextRun = await rollbackRun(run.id);
+      setRun(nextRun);
+      setAnnouncement("Local source integration rolled back from backup.");
+      void refreshOverview();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Rollback failed.";
       setApiError(message);
       setAnnouncement(message);
     } finally {
@@ -272,6 +343,50 @@ export function App() {
       </div>
 
       <main id="main-content">
+        <nav className="primary-tabs" aria-label="Workspace sections">
+          <button
+            type="button"
+            className={`primary-tab${activeTab === "assessments" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("assessments")}
+          >
+            Assessments & Repair
+          </button>
+          <button
+            type="button"
+            className={`primary-tab${activeTab === "overview" ? " is-active" : ""}`}
+            onClick={() => {
+              setActiveTab("overview");
+              void refreshOverview();
+            }}
+          >
+            Overview & History
+          </button>
+          <button
+            type="button"
+            className={`primary-tab${activeTab === "monitoring" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("monitoring")}
+          >
+            Continuous Monitoring
+            {alertCount > 0 ? <span className="tab-badge">{alertCount}</span> : null}
+          </button>
+        </nav>
+
+        {activeTab === "overview" ? (
+          <OverviewPanel
+            overview={overview}
+            runs={runHistory}
+            currentRun={run}
+            loading={loadingOverview}
+            onRefresh={() => void refreshOverview()}
+            onSelectRun={(id) => void handleSelectRun(id)}
+          />
+        ) : activeTab === "monitoring" ? (
+          <MonitoringPanel
+            sampleTarget={config.sampleTarget}
+            onAlertCountChange={setAlertCount}
+          />
+        ) : (
+        <>
         <section className="hero" aria-labelledby="page-title">
           <div className="hero-copy">
             <p className="eyebrow"><span>AccessPilot workspace</span></p>
@@ -313,7 +428,37 @@ export function App() {
             <ol className="process-list">
               {processSteps.map((step, index) => {
                 const Icon = step.icon;
-                return (
+                const handleSelectRun = async (runId: string) => {
+    setApiError("");
+    try {
+      const selected = await getRun(runId);
+      setRun(selected);
+      setActiveTab("assessments");
+      setAnnouncement(`Loaded run ${runId.slice(0, 8)} from persisted history.`);
+    } catch (error) {
+      setApiError(error instanceof Error ? error.message : "Could not load selected run.");
+    }
+  };
+
+  const handleRollback = async () => {
+    if (!run?.id) return;
+    setSubmittingDecision(true);
+    setApiError("");
+    try {
+      const nextRun = await rollbackRun(run.id);
+      setRun(nextRun);
+      setAnnouncement("Local source integration rolled back from backup.");
+      void refreshOverview();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Rollback failed.";
+      setApiError(message);
+      setAnnouncement(message);
+    } finally {
+      setSubmittingDecision(false);
+    }
+  };
+
+  return (
                   <li key={step.title}>
                     <span className="step-number">0{index + 1}</span>
                     <span className="step-icon"><Icon /></span>
@@ -350,6 +495,7 @@ export function App() {
                 refreshing={refreshing}
                 onRefresh={() => void refreshRun(true)}
               />
+              <AgentTimeline run={run} />
               <nav className="workspace-nav" aria-label="Run workspace sections">
                 <a href="#scan-results"><span>01</span> Findings</a>
                 <a href="#repair-plan"><span>02</span> Repair plan</a>
@@ -369,6 +515,7 @@ export function App() {
                   run={run}
                   submitting={submittingDecision}
                   onDecision={handleDecision}
+                  onRollback={handleRollback}
                 />
               </div>
             </>
@@ -378,6 +525,8 @@ export function App() {
             <RunEmptyState />
           )}
         </div>
+        </>
+        )}
       </main>
 
       <footer className="site-footer">

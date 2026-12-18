@@ -24,7 +24,7 @@ from app.schemas import (
 )
 from app.settings import AccessPilotSettings, get_settings
 
-from .safety import sanitized_environment, validate_editable_path
+from .safety import redact_text, sanitized_environment, validate_editable_path
 
 _AUTOMATIC_RULES = {
     "html-has-lang",
@@ -261,6 +261,8 @@ class RepairEngine:
                     additions=additions,
                     deletions=deletions,
                     diff=diff,
+                    original_content=redact_text(original, limit=200_000),
+                    modified_content=redact_text(final, limit=200_000),
                 )
             )
         return changes
